@@ -68,7 +68,7 @@ class GithubRunnerConfig extends BaseModel
 
     /**
      * Labels sent to GitHub when a runner is registered. A server whose architecture is unknown or not
-     * supported gets no architecture label, so it never takes a job that asks for one.
+     * supported gets no architecture label, so it never runs a job that asks for one.
      *
      * @return array<int, string>
      */
@@ -99,6 +99,28 @@ class GithubRunnerConfig extends BaseModel
         }
 
         return array_diff($requested, $this->registeredLabels()) === [];
+    }
+
+    /**
+     * Also accepts a job whose only open question is the architecture of a server that is not detected yet.
+     * GitHub announces a queued job once, so a job refused before the detection would never start.
+     * Provisioning uses matchesLabels(), so the job waits in the queue until the architecture is known.
+     * If it does not match then, the job is dropped after the queue wait timeout.
+     *
+     * @param  array<int, string>  $requestedLabels
+     */
+    public function canQueueLabels(array $requestedLabels): bool
+    {
+        if ($this->matchesLabels($requestedLabels)) {
+            return true;
+        }
+        if ($this->server === null || $this->server->hasKnownArchitecture()) {
+            return false;
+        }
+
+        return collect(self::ARCHITECTURE_LABELS)->contains(fn (string $architecture) => $this->matchesLabels(
+            array_filter($requestedLabels, fn (string $label) => strtolower($label) !== $architecture)
+        ));
     }
 
     public function occupiedRunnerCount(): int

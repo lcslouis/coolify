@@ -157,11 +157,11 @@ class ReconcileGithubRunnersJob implements ShouldBeUnique, ShouldQueue
 
     /**
      * Servers that were validated before Coolify collected server details have no architecture, so their
-     * runners would never match jobs that ask for one.
+     * runners would never run jobs that ask for one.
      */
     private function detectMissingArchitecture(Server $server): void
     {
-        if (filled(data_get($server->server_metadata, 'arch'))) {
+        if ($server->hasKnownArchitecture()) {
             return;
         }
 
@@ -170,10 +170,13 @@ class ReconcileGithubRunnersJob implements ShouldBeUnique, ShouldQueue
             return;
         }
 
-        // Merge into the saved row: server_metadata also holds the transfer and migration state.
+        // Merge into the saved row: server_metadata also holds the transfer and migration state, and a
+        // validation can store the architecture while this check runs.
         DB::transaction(function () use ($server, $architecture) {
             $locked = Server::query()->lockForUpdate()->find($server->id);
-            $locked?->update(['server_metadata' => [...($locked->server_metadata ?? []), 'arch' => $architecture]]);
+            if ($locked && ! $locked->hasKnownArchitecture()) {
+                $locked->update(['server_metadata' => [...($locked->server_metadata ?? []), 'arch' => $architecture]]);
+            }
         });
     }
 

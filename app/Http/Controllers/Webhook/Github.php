@@ -307,7 +307,7 @@ class Github extends Controller
                 ->where('is_enabled', true)
                 ->with('server')
                 ->get()
-                ->filter(fn (GithubRunnerConfig $config) => $config->matchesLabels($labels));
+                ->filter(fn (GithubRunnerConfig $config) => $config->canQueueLabels($labels));
             if ($matchingConfigs->isEmpty()) {
                 return response('Nothing to do. No runner configuration matches the job labels.');
             }
