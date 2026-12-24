@@ -175,6 +175,37 @@ describe('workflow_job webhook', function () {
         'github hosted' => [['ubuntu-latest']],
     ]);
 
+    it('queues a job that asks for the architecture of the server', function (string $serverArchitecture, array $labels) {
+        $this->server->update(['server_metadata' => ['arch' => $serverArchitecture]]);
+
+        sendWorkflowJobWebhook($this, $this->githubApp, 'runner-secret', 'queued', ['labels' => $labels])->assertOk();
+
+        expect(GithubRunnerExecution::sole()->labels)->toBe($labels);
+        Queue::assertPushed(ProvisionGithubRunnerJob::class, 1);
+    })->with([
+        'X64 on an x86_64 server' => ['x86_64', ['self-hosted', 'Linux', 'X64', 'coolify']],
+        'lowercase x64 on an x86_64 server' => ['x86_64', ['self-hosted', 'linux', 'x64', 'coolify']],
+        'ARM64 on an aarch64 server' => ['aarch64', ['self-hosted', 'Linux', 'ARM64', 'Coolify']],
+    ]);
+
+    it('ignores jobs that ask for an architecture the server does not have', function (?string $serverArchitecture, array $labels) {
+        $this->server->update(['server_metadata' => $serverArchitecture === null ? null : ['arch' => $serverArchitecture]]);
+
+        sendWorkflowJobWebhook($this, $this->githubApp, 'runner-secret', 'queued', ['labels' => $labels])
+            ->assertSee('No runner configuration matches the job labels');
+
+        expect(GithubRunnerExecution::count())->toBe(0);
+        Queue::assertNothingPushed();
+    })->with([
+        'ARM64 on an x86_64 server' => ['x86_64', ['self-hosted', 'ARM64', 'coolify']],
+        'X64 on an aarch64 server' => ['aarch64', ['self-hosted', 'X64', 'coolify']],
+        '32-bit ARM on an aarch64 server' => ['aarch64', ['self-hosted', 'ARM', 'coolify']],
+        'both architectures' => ['x86_64', ['self-hosted', 'X64', 'ARM64', 'coolify']],
+        'X64 on an unsupported architecture' => ['riscv64', ['self-hosted', 'X64', 'coolify']],
+        'X64 before the architecture is known' => [null, ['self-hosted', 'X64', 'coolify']],
+        'architecture without a custom label' => ['x86_64', ['self-hosted', 'Linux', 'X64']],
+    ]);
+
     it('does not provision a runner for a pull request job when no matching configuration allows them', function (string $event) {
         Http::preventStrayRequests();
         fakeWorkflowRunApi($this->githubApp, Http::response(['id' => 321, 'event' => $event]));
@@ -586,6 +617,29 @@ describe('provisioning', function () {
             ->not->toContain('SECRET-JIT-CONFIG')
             ->not->toContain('/var/run/docker.sock:/var/run/docker.sock');
     });
+
+    it('starts the runner on the server with the requested architecture and registers its label', function (string $requested, string $otherArchitecture, string $architecture, string $registered) {
+        Queue::fake();
+        fakeRunnerGithubApi($this->githubApp);
+        Process::fake(['*' => Process::result(output: '29.8.0')]);
+        $otherServer = runnerTestServer($this->team);
+        $otherServer->update(['server_metadata' => ['arch' => $otherArchitecture]]);
+        runnerTestConfig($otherServer, $this->githubApp);
+        $server = runnerTestServer($this->team);
+        $server->update(['server_metadata' => ['arch' => $architecture]]);
+        runnerTestConfig($server, $this->githubApp);
+        $execution = runnerTestExecution($this->githubApp, ['labels' => ['self-hosted', 'Linux', $requested, 'coolify']]);
+
+        (new ProvisionGithubRunnerJob($execution->id))->handle();
+
+        expect($execution->fresh()->status)->toBe(GithubRunnerStatus::Idle)
+            ->and($execution->fresh()->server_id)->toBe($server->id);
+        Http::assertSent(fn ($request) => str_ends_with($request->url(), '/generate-jitconfig')
+            && $request['labels'] === ['self-hosted', 'linux', $registered, 'coolify']);
+    })->with([
+        'X64' => ['X64', 'aarch64', 'x86_64', 'x64'],
+        'ARM64' => ['ARM64', 'x86_64', 'aarch64', 'arm64'],
+    ]);
 
     it('keeps the execution queued when every server is at capacity', function () {
         Queue::fake();
@@ -1061,6 +1115,28 @@ describe('cleanup and reconciliation', function () {
             ->and($waiting->fresh()->status)->toBe(GithubRunnerStatus::Queued);
         Queue::assertPushed(ProvisionGithubRunnerJob::class, fn ($job) => $job->executionId === $waiting->id);
         Queue::assertNotPushed(ProvisionGithubRunnerJob::class, fn ($job) => $job->executionId === $expired->id);
+    });
+
+    it('detects the missing architecture of a runner server so that jobs can ask for it', function () {
+        Queue::fake();
+        $this->server->update(['server_metadata' => ['cpus' => 4]]);
+        fakeRemoteProcesses(['*uname -m*' => Process::result(output: "aarch64\n")]);
+
+        (new ReconcileGithubRunnersJob($this->server->id))->handle();
+
+        expect($this->server->fresh()->server_metadata)->toBe(['cpus' => 4, 'arch' => 'aarch64']);
+        sendWorkflowJobWebhook($this, $this->githubApp, 'runner-secret', 'queued', ['labels' => ['self-hosted', 'ARM64', 'coolify']])->assertOk();
+        expect(GithubRunnerExecution::sole()->status)->toBe(GithubRunnerStatus::Queued);
+    });
+
+    it('does not check a known architecture again', function () {
+        $this->server->update(['server_metadata' => ['arch' => 'x86_64']]);
+        fakeRemoteProcesses(['*uname -m*' => Process::result(output: "aarch64\n")]);
+
+        (new ReconcileGithubRunnersJob($this->server->id))->handle();
+
+        expect($this->server->fresh()->server_metadata)->toBe(['arch' => 'x86_64']);
+        Process::assertDidntRun(fn (PendingProcess $process) => str_contains(remoteProcessScript($process), 'uname -m'));
     });
 
     it('does not touch runners when the container list cannot be read', function () {
